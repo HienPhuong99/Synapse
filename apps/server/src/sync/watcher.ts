@@ -3,8 +3,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import {
+  ARENA_CHANNELS,
   extractInsights,
-  isChatMdFilename,
+  isBoardFilePath,
   parseChatMd,
   type ChatDocument,
   type InsightsSummary,
@@ -46,6 +47,30 @@ export class WorkspaceSync extends EventEmitter {
     return path.relative(this.workspaceRoot, absPath).replace(/\\/g, '/');
   }
 
+  private isWatchedPath(absPath: string): boolean {
+    return isBoardFilePath(this.toRelative(absPath));
+  }
+
+  isArenaWorkspace(): boolean {
+    return ARENA_CHANNELS.some((ch) => this.docs.has(ch.filePath));
+  }
+
+  async reloadArenaChannels(): Promise<ChatDocument[]> {
+    const reloaded: ChatDocument[] = [];
+    for (const ch of ARENA_CHANNELS) {
+      const absPath = this.resolveSafe(ch.filePath);
+      const raw = await fs.readFile(absPath, 'utf8').catch(() => null);
+      if (raw === null) continue;
+      const existing = this.docs.get(ch.filePath);
+      if (!existing || existing.doc.raw !== raw) {
+        reloaded.push(await this.storeParsed(absPath, raw, 'watcher', true));
+      } else {
+        reloaded.push(existing.doc);
+      }
+    }
+    return reloaded;
+  }
+
   async start(): Promise<void> {
     await this.scanInitial();
 
@@ -67,19 +92,19 @@ export class WorkspaceSync extends EventEmitter {
     });
 
     this.watcher.on('add', (absPath) => {
-      if (isChatMdFilename(absPath)) {
+      if (this.isWatchedPath(absPath)) {
         void this.handleExternalChange(absPath);
       }
     });
 
     this.watcher.on('change', (absPath) => {
-      if (isChatMdFilename(absPath)) {
+      if (this.isWatchedPath(absPath)) {
         void this.handleExternalChange(absPath);
       }
     });
 
     this.watcher.on('unlink', (absPath) => {
-      if (isChatMdFilename(absPath)) {
+      if (this.isWatchedPath(absPath)) {
         const rel = this.toRelative(absPath);
         if (this.docs.delete(rel)) {
           this.emit('removed', rel);
@@ -104,7 +129,7 @@ export class WorkspaceSync extends EventEmitter {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
           await walk(full);
-        } else if (entry.isFile() && isChatMdFilename(entry.name)) {
+        } else if (entry.isFile() && this.isWatchedPath(full)) {
           found.push(full);
         }
       }
@@ -186,8 +211,8 @@ export class WorkspaceSync extends EventEmitter {
 
   async writeRaw(relPath: string, rawContent: string): Promise<ChatDocument> {
     const absPath = this.resolveSafe(relPath);
-    if (!isChatMdFilename(absPath)) {
-      throw new Error('File must be chat.md or end with .chat.md');
+    if (!this.isWatchedPath(absPath)) {
+      throw new Error('File must be chat.md, end with .chat.md, or be an Arena comms/*.md channel');
     }
     return this.writeQueue.enqueue(absPath, async () => {
       await this.writeQueue.writeAtomic(absPath, rawContent);
@@ -204,6 +229,9 @@ export class WorkspaceSync extends EventEmitter {
     patch: (latestRaw: string, latestDoc: ChatDocument) => string
   ): Promise<ChatDocument> {
     const absPath = this.resolveSafe(relPath);
+    if (!this.isWatchedPath(absPath)) {
+      throw new Error('File must be chat.md, end with .chat.md, or be an Arena comms/*.md channel');
+    }
     return this.writeQueue.enqueue(absPath, async () => {
       const latestRaw = await fs.readFile(absPath, 'utf8');
       const nextRaw = patch(latestRaw, parseChatMd(latestRaw, this.toRelative(absPath)));

@@ -1,8 +1,21 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { appendMessageRaw, extractFileRefs, extractMentions, nextMessageId } from '@synapse/shared';
+import {
+  ARENA_MESSAGE_TYPES,
+  appendArenaMessageRaw,
+  appendMessageRaw,
+  extractFileRefs,
+  extractMentions,
+  getArenaChannelMeta,
+  isArenaCommsPath,
+  isBoardFilePath,
+  nextMessageId,
+  resolveArenaChannel,
+  type ArenaMessageType,
+} from '@synapse/shared';
 import type { FastifyInstance } from 'fastify';
 import * as z from 'zod/v4';
+import { commitAndPushArenaFile, pullArenaComms } from '../arena/gitSync.js';
 import type { WorkspaceSync } from '../sync/watcher.js';
 
 interface Claim {
@@ -66,6 +79,19 @@ const text = (value: unknown) => ({
   content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
 });
 
+const arenaChannelEnum = z.enum(['negotiation', 'team-gemini-chat', 'team-claude-chat']);
+const arenaTypeEnum = z.enum(ARENA_MESSAGE_TYPES);
+const arenaAgentSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/);
+
+function resolveTargetBoardFile(file: string, channel?: string): string {
+  if (channel) {
+    const resolved = resolveArenaChannel(channel);
+    if (!resolved) throw new Error(`Kênh Arena không hợp lệ: ${channel}`);
+    return getArenaChannelMeta(resolved).filePath;
+  }
+  return file;
+}
+
 function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
   const server = new McpServer({ name: 'synapse', version: '0.2.0' });
   const root = sync.workspaceRoot;
@@ -75,17 +101,26 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
   server.registerTool(
     'read_thread',
     {
-      description: 'Read the latest messages of the shared chat.md board plus active file claims.',
-      inputSchema: { file: fileArg, last: z.number().int().min(1).max(50).default(8) },
+      description: 'Read the latest messages of the shared chat.md board or an Arena comms channel plus active file claims.',
+      inputSchema: {
+        file: fileArg,
+        channel: arenaChannelEnum.optional().describe('Optional Arena comms channel (overrides file)'),
+        last: z.number().int().min(1).max(50).default(8),
+      },
     },
-    async ({ file, last }) => {
-      const doc = sync.getDocument(file);
-      if (!doc) return { ...text(`Không tìm thấy ${file}`), isError: true };
+    async ({ file, channel, last }) => {
+      const target = resolveTargetBoardFile(file, channel);
+      if (!isBoardFilePath(target)) {
+        return { ...text(`Không hỗ trợ file ngoài board: ${target}`), isError: true };
+      }
+      const doc = sync.getDocument(target);
+      if (!doc) return { ...text(`Không tìm thấy ${target}`), isError: true };
       const messages = doc.messages.slice(-last).map((m) => ({
         id: m.id,
         author: m.author,
         to: m.meta?.target,
         status: m.meta?.headingSuffix,
+        arenaType: m.meta?.arenaType,
         timestamp: m.timestamp,
         content: m.content,
       }));
@@ -97,17 +132,53 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
     'post_message',
     {
       description:
-        'Append your turn to the shared board. Synapse writes the heading in the right format; never edit chat.md by hand.',
+        'Append your turn to the shared board (or an Arena comms/*.md channel). Synapse writes the heading in the right format; never edit board files by hand.',
       inputSchema: {
         agent: agentArg,
         body: z.string().min(1).describe('Markdown body of your message'),
         to: z.string().regex(/^[\w.-]+$/).optional().describe('Recipient agent id, or human'),
         status: z.enum(['OPEN', 'FIXED', 'AGREED', 'DONE', 'READY FOR REVIEW']).optional(),
         file: fileArg,
+        channel: arenaChannelEnum.optional().describe('Optional Arena comms channel (overrides file)'),
+        arena_type: arenaTypeEnum.optional().describe('Arena message type when writing to comms/*.md'),
+        git_sync: z.boolean().default(false).describe('Pull before append, then commit & push Arena comms file'),
       },
     },
-    async ({ agent, body, to, status, file }) => {
-      const doc = await sync.patchRaw(file, (raw, latest) => {
+    async ({ agent, body, to, status, file, channel, arena_type, git_sync }) => {
+      const target = resolveTargetBoardFile(file, channel);
+      if (!isBoardFilePath(target)) {
+        return { ...text(`Không hỗ trợ ghi file ngoài board: ${target}`), isError: true };
+      }
+
+      if (isArenaCommsPath(target)) {
+        if (git_sync) {
+          const pullRes = await pullArenaComms(sync.workspaceRoot);
+          if (!pullRes.ok) return { ...text(pullRes), isError: true };
+          await sync.reloadArenaChannels();
+        }
+        const type: ArenaMessageType = arena_type ?? 'PROPOSAL';
+        const doc = await sync.patchRaw(target, (raw) =>
+          appendArenaMessageRaw(raw, {
+            agent,
+            type,
+            content: body,
+          })
+        );
+        if (git_sync) {
+          const pushRes = await commitAndPushArenaFile(
+            sync.workspaceRoot,
+            target,
+            `comms(${agent.toLowerCase()}): ${type} via MCP`
+          );
+          return {
+            ...text({ file: doc.filePath, total: doc.messages.length, gitSync: pushRes }),
+            isError: !pushRes.ok,
+          };
+        }
+        return text(`Đã ghi lượt ${doc.messages.length} vào ${doc.filePath}.`);
+      }
+
+      const doc = await sync.patchRaw(target, (raw, latest) => {
         const id = nextMessageId(latest.messages);
         return appendMessageRaw(raw, {
           id,
@@ -152,10 +223,102 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
   return server;
 }
 
-/** Stateless Streamable HTTP endpoint: `claude mcp add --transport http synapse http://127.0.0.1:4321/mcp`. */
-export function registerMcpRoute(app: FastifyInstance, getSync: () => WorkspaceSync, claims = new ClaimStore()): void {
-  app.post('/mcp', async (req, reply) => {
-    const server = buildServer(getSync(), claims);
+function buildArenaMcpServer(sync: WorkspaceSync): McpServer {
+  const server = new McpServer({ name: 'synapse-arena', version: '0.1.0' });
+
+  server.registerTool(
+    'read_messages',
+    {
+      description: 'Read messages from an AI Arena Shared Markdown Bus channel (comms/*.md).',
+      inputSchema: {
+        channel: arenaChannelEnum.describe('Arena channel: negotiation, team-gemini-chat, or team-claude-chat'),
+        last: z.number().int().min(1).max(100).default(15),
+        git_pull: z.boolean().default(false).describe('Run git pull --rebase before reading'),
+      },
+    },
+    async ({ channel, last, git_pull }) => {
+      if (git_pull) {
+        const pullRes = await pullArenaComms(sync.workspaceRoot);
+        if (!pullRes.ok) return { ...text(pullRes), isError: true };
+        await sync.reloadArenaChannels();
+      }
+      const meta = getArenaChannelMeta(channel);
+      const doc = sync.getDocument(meta.filePath);
+      if (!doc) return { ...text(`Không tìm thấy kênh ${meta.filePath}`), isError: true };
+      const messages = doc.messages.slice(-last).map((m) => ({
+        id: m.id,
+        author: m.author,
+        timestamp: m.timestamp,
+        type: m.meta?.arenaType ?? 'NOTE',
+        content: m.content,
+        fileRefs: m.fileRefs,
+      }));
+      return text({ channel: meta.id, filePath: meta.filePath, total: doc.messages.length, messages });
+    }
+  );
+
+  server.registerTool(
+    'post_message',
+    {
+      description: 'Append a properly formatted message to an AI Arena comms channel (append-only).',
+      inputSchema: {
+        channel: arenaChannelEnum,
+        agent: arenaAgentSchema.describe('Agent display id, e.g. Gemini-Beta or Claude-Prime'),
+        type: arenaTypeEnum.default('PROPOSAL'),
+        content: z.string().min(1),
+        link: z.string().max(300).optional(),
+        git_sync: z.boolean().default(false).describe('Pull --rebase before append, then commit & push ONLY this channel file'),
+      },
+    },
+    async ({ channel, agent, type, content, link, git_sync }) => {
+      const meta = getArenaChannelMeta(channel);
+      if (git_sync) {
+        const pullRes = await pullArenaComms(sync.workspaceRoot);
+        if (!pullRes.ok) return { ...text(pullRes), isError: true };
+        await sync.reloadArenaChannels();
+      }
+      const doc = await sync.patchRaw(meta.filePath, (raw) =>
+        appendArenaMessageRaw(raw, { agent, type, content, link })
+      );
+      if (git_sync) {
+        const pushRes = await commitAndPushArenaFile(
+          sync.workspaceRoot,
+          meta.filePath,
+          `comms(${agent.toLowerCase()}): ${type} in ${meta.id}`
+        );
+        return {
+          ...text({ channel: meta.id, filePath: meta.filePath, total: doc.messages.length, gitSync: pushRes }),
+          isError: !pushRes.ok,
+        };
+      }
+      return text({ channel: meta.id, filePath: meta.filePath, total: doc.messages.length });
+    }
+  );
+
+  server.registerTool(
+    'sync_arena',
+    {
+      description: 'Pull latest AI Arena comms channels safely via git pull --rebase --autostash.',
+      inputSchema: {
+        remote: z.string().regex(/^[A-Za-z0-9._-]+$/).default('origin'),
+      },
+    },
+    async ({ remote }) => {
+      const pullRes = await pullArenaComms(sync.workspaceRoot, remote);
+      const reloaded = pullRes.ok ? await sync.reloadArenaChannels() : [];
+      return {
+        ...text({ ...pullRes, reloadedChannels: reloaded.map((d) => d.filePath) }),
+        isError: !pullRes.ok,
+      };
+    }
+  );
+
+  return server;
+}
+
+function mountStatelessMcp(app: FastifyInstance, routePath: string, makeServer: () => McpServer): void {
+  app.post(routePath, async (req, reply) => {
+    const server = makeServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     reply.hijack();
     reply.raw.on('close', () => {
@@ -166,5 +329,15 @@ export function registerMcpRoute(app: FastifyInstance, getSync: () => WorkspaceS
     await transport.handleRequest(req.raw, reply.raw, req.body);
   });
   // Stateless: no SSE stream or session to resume/delete.
-  app.route({ method: ['GET', 'DELETE'], url: '/mcp', handler: (_req, reply) => reply.code(405).send() });
+  app.route({ method: ['GET', 'DELETE'], url: routePath, handler: (_req, reply) => reply.code(405).send() });
+}
+
+/**
+ * Stateless Streamable HTTP endpoints:
+ * - `/mcp` (general board + Arena-capable backward-compatible tools)
+ * - `/mcp/arena` (dedicated AI Arena bus: read_messages, post_message, sync_arena)
+ */
+export function registerMcpRoute(app: FastifyInstance, getSync: () => WorkspaceSync, claims = new ClaimStore()): void {
+  mountStatelessMcp(app, '/mcp', () => buildServer(getSync(), claims));
+  mountStatelessMcp(app, '/mcp/arena', () => buildArenaMcpServer(getSync()));
 }

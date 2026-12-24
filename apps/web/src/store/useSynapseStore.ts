@@ -1,13 +1,17 @@
 import { create } from 'zustand';
-import type {
-  AgentPresence,
-  AgentRuntimeState,
-  ChatDocument,
-  EphemeralStreamState,
-  FileTreeNode,
-  InsightsSummary,
-  SessionListItem,
-  WsServerEvent,
+import {
+  isArenaCommsPath,
+  type AgentPresence,
+  type AgentRuntimeState,
+  type ArenaChannelId,
+  type ArenaMessageType,
+  type ArenaStatePayload,
+  type ChatDocument,
+  type EphemeralStreamState,
+  type FileTreeNode,
+  type InsightsSummary,
+  type SessionListItem,
+  type WsServerEvent,
 } from '@synapse/shared';
 import { api } from '../lib/api.ts';
 
@@ -38,8 +42,14 @@ interface SynapseStore {
   composerText: string;
   filePreview: FilePreviewState | null;
   errorBanner: string | null;
+  viewMode: 'workspace' | 'arena';
+  arenaState: ArenaStatePayload | null;
+  arenaSyncing: boolean;
+  arenaNotice: { text: string; tone: 'info' | 'success' | 'error' } | null;
 
   setWsConnected: (connected: boolean) => void;
+  setViewMode: (mode: 'workspace' | 'arena') => void;
+  clearArenaNotice: () => void;
   setSplitView: (open: boolean) => void;
   setComposerText: (text: string) => void;
   appendComposerToken: (token: string) => void;
@@ -49,6 +59,16 @@ interface SynapseStore {
   closeFilePreview: () => void;
 
   loadWorkspace: () => Promise<void>;
+  loadArenaState: (autoSwitch?: boolean) => Promise<void>;
+  syncArena: () => Promise<void>;
+  postArenaMessage: (payload: {
+    channel: ArenaChannelId;
+    agent: string;
+    type: ArenaMessageType;
+    content: string;
+    link?: string;
+    gitSync?: boolean;
+  }) => Promise<boolean>;
   switchWorkspace: (workspaceRoot: string) => Promise<void>;
   selectSession: (filePath: string) => Promise<void>;
   openFilePreview: (filePath: string) => Promise<void>;
@@ -76,8 +96,14 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
   composerText: '',
   filePreview: null,
   errorBanner: null,
+  viewMode: 'workspace',
+  arenaState: null,
+  arenaSyncing: false,
+  arenaNotice: null,
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
+  setViewMode: (viewMode) => set({ viewMode }),
+  clearArenaNotice: () => set({ arenaNotice: null }),
   setSplitView: (splitView) => set({ splitView }),
   setComposerText: (composerText) => set({ composerText }),
   appendComposerToken: (token) =>
@@ -105,8 +131,84 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
       } else if (current) {
         await get().selectSession(current);
       }
+      await get().loadArenaState(true);
     } catch (err) {
       set({ errorBanner: err instanceof Error ? err.message : 'Không thể tải workspace.' });
+    }
+  },
+
+  loadArenaState: async (autoSwitch = false) => {
+    try {
+      const state = await api.getArenaState();
+      set((s) => ({
+        arenaState: state,
+        viewMode: autoSwitch && state.isArenaWorkspace ? 'arena' : s.viewMode,
+      }));
+    } catch {
+      // Non-fatal when viewing a standard Synapse workspace
+    }
+  },
+
+  syncArena: async () => {
+    set({ arenaSyncing: true, arenaNotice: null });
+    try {
+      const res = await api.syncArena();
+      set({
+        arenaState: res.state,
+        arenaSyncing: false,
+        arenaNotice: res.ok
+          ? {
+              text: `Đã đồng bộ ${res.pull.remote ?? 'origin'}/${res.pull.branch ?? 'main'}${res.pull.detail ? ` — ${res.pull.detail}` : ''}`,
+              tone: 'success',
+            }
+          : {
+              text: res.pull.error || 'Đồng bộ Git thất bại.',
+              tone: 'error',
+            },
+      });
+    } catch (err) {
+      set({
+        arenaSyncing: false,
+        arenaNotice: {
+          text: err instanceof Error ? err.message : 'Đồng bộ Git thất bại.',
+          tone: 'error',
+        },
+      });
+    }
+  },
+
+  postArenaMessage: async (payload) => {
+    set({ arenaSyncing: true, arenaNotice: null });
+    try {
+      const res = await api.postArenaMessage(payload);
+      const gitInfo = res.gitSync;
+      set({
+        arenaState: res.state,
+        arenaSyncing: false,
+        arenaNotice: gitInfo
+          ? gitInfo.ok
+            ? {
+                text: gitInfo.pushed
+                  ? `Đã ghi & push (${gitInfo.commitSha ?? 'ok'}) lên ${payload.channel}.`
+                  : gitInfo.detail || `Đã ghi vào ${payload.channel}.`,
+                tone: 'success',
+              }
+            : {
+                text: `Đã ghi cục bộ nhưng git sync lỗi: ${gitInfo.error ?? 'không rõ'}`,
+                tone: 'error',
+              }
+          : { text: `Đã ghi nối vào kênh ${payload.channel}.`, tone: 'success' },
+      });
+      return true;
+    } catch (err) {
+      set({
+        arenaSyncing: false,
+        arenaNotice: {
+          text: err instanceof Error ? err.message : 'Không gửi được tin nhắn Arena.',
+          tone: 'error',
+        },
+      });
+      return false;
     }
   },
 
@@ -131,6 +233,7 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
     if (data.sessions.length > 0) {
       await get().selectSession(data.sessions[0].filePath);
     }
+    await get().loadArenaState(true);
   },
 
   selectSession: async (filePath: string) => {
@@ -180,6 +283,7 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
         if (event.sessions.length > 0) {
           void get().selectSession(event.sessions[0].filePath);
         }
+        void get().loadArenaState(true);
         break;
       }
       case 'session:updated': {
@@ -190,6 +294,9 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
             insights: event.insights,
             lastSyncSource: event.source,
           });
+        }
+        if (isArenaCommsPath(event.document.filePath)) {
+          void get().loadArenaState(false);
         }
         break;
       }

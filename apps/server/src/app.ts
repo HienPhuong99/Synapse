@@ -6,16 +6,30 @@ import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { WebSocket } from 'ws';
 import {
+  ARENA_CHANNELS,
+  appendArenaMessageRaw,
   compactChatMdRaw,
+  computeArenaScoreTotals,
   extractInsights,
+  getArenaChannelMeta,
+  isArenaCommsPath,
+  isValidArenaAgent,
+  isValidArenaMessageType,
+  resolveArenaChannel,
   serializeChatMd,
+  validateArenaScores,
   type AgentConfig,
+  type ArenaChannelSnapshot,
+  type ArenaMessageType,
+  type ArenaScoresData,
+  type ArenaStatePayload,
   type ChatDocument,
   type OrchestrationMode,
   type PresenceIngestPayload,
   type ProviderSettings,
   type WsServerEvent,
 } from '@synapse/shared';
+import { commitAndPushArenaFile, pullArenaComms } from './arena/gitSync.js';
 import { registerMcpRoute } from './mcp/server.js';
 import { getWorkspaceFileTree, readSafeWorkspaceFile } from './orchestrator/context.js';
 import { ConversationOrchestrator } from './orchestrator/engine.js';
@@ -171,6 +185,89 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
   app.get('/api/sessions', async () => ({
     sessions: sync.listSessions(),
   }));
+
+  app.get('/api/arena/state', async () => buildArenaState(sync));
+
+  app.post<{
+    Body: {
+      channel?: string;
+      agent?: string;
+      type?: string;
+      content?: string;
+      link?: string;
+      gitSync?: boolean;
+    };
+  }>('/api/arena/messages', async (req, reply) => {
+    const body = req.body ?? {};
+    const channelId = typeof body.channel === 'string' ? resolveArenaChannel(body.channel) : null;
+    if (!channelId) {
+      return reply.code(400).send({ error: 'Kênh Arena không hợp lệ (chỉ chấp nhận negotiation, team-gemini-chat, team-claude-chat).' });
+    }
+    const agent = typeof body.agent === 'string' ? body.agent.trim() : '';
+    if (!isValidArenaAgent(agent)) {
+      return reply.code(400).send({ error: 'Tên agent không hợp lệ.' });
+    }
+    const rawType = typeof body.type === 'string' ? body.type.trim().toUpperCase() : 'PROPOSAL';
+    if (!isValidArenaMessageType(rawType)) {
+      return reply.code(400).send({ error: `Loại tin nhắn không hợp lệ: ${rawType}` });
+    }
+    const content = typeof body.content === 'string' ? body.content.trim() : '';
+    if (!content) {
+      return reply.code(400).send({ error: 'Nội dung tin nhắn không được để trống.' });
+    }
+    const link = typeof body.link === 'string' && body.link.trim() ? body.link.trim().slice(0, 300) : undefined;
+    const channelMeta = getArenaChannelMeta(channelId);
+    const shouldSync = Boolean(body.gitSync);
+
+    if (shouldSync) {
+      const pullRes = await pullArenaComms(sync.workspaceRoot);
+      if (!pullRes.ok) {
+        return reply.code(409).send({ error: pullRes.error, detail: pullRes.detail, state: await buildArenaState(sync) });
+      }
+      await sync.reloadArenaChannels();
+    }
+
+    const exists = sync.getDocument(channelMeta.filePath) !== null;
+    if (!exists) {
+      return reply.code(404).send({ error: `Không tìm thấy file kênh ${channelMeta.filePath} trong workspace hiện tại.` });
+    }
+
+    await sync.patchRaw(channelMeta.filePath, (raw) =>
+      appendArenaMessageRaw(raw, {
+        agent,
+        type: rawType as ArenaMessageType,
+        content,
+        link,
+      })
+    );
+
+    const gitSyncResult = shouldSync
+      ? await commitAndPushArenaFile(
+          sync.workspaceRoot,
+          channelMeta.filePath,
+          `comms(${agent.toLowerCase()}): ${rawType} in ${channelMeta.id}`
+        )
+      : undefined;
+
+    return {
+      ok: gitSyncResult ? gitSyncResult.ok : true,
+      gitSync: gitSyncResult,
+      state: await buildArenaState(sync),
+    };
+  });
+
+  app.post<{ Body: { remote?: string } }>('/api/arena/sync', async (req) => {
+    const remote = typeof req.body?.remote === 'string' && req.body.remote.trim() ? req.body.remote.trim() : 'origin';
+    const pull = await pullArenaComms(sync.workspaceRoot, remote);
+    if (pull.ok) {
+      await sync.reloadArenaChannels();
+    }
+    return {
+      ok: pull.ok,
+      pull,
+      state: await buildArenaState(sync),
+    };
+  });
 
   app.get<{ Querystring: { path?: string } }>('/api/sessions/doc', async (req, reply) => {
     const relPath = req.query.path;
@@ -372,6 +469,9 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
 
     const filePath = sync.getDocument(relPath)?.filePath;
     if (!filePath) return reply.code(404).send({ error: 'Không tìm thấy file' });
+    if (isArenaCommsPath(filePath)) {
+      return reply.code(400).send({ error: 'Kênh Arena chỉ hỗ trợ ghi nối (append-only), không nén lịch sử.' });
+    }
     const pre = compactChatMdRaw(await fsPromises.readFile(sync.resolveSafe(filePath), 'utf8'), keepLatest);
     if (!pre) {
       const doc = sync.getDocument(filePath)!;
@@ -461,6 +561,57 @@ function hostOf(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+async function readArenaScoresReadOnly(workspaceRoot: string): Promise<{
+  scores: ArenaScoresData | null;
+  error: string | null;
+}> {
+  const scoresPath = path.join(workspaceRoot, 'scores.json');
+  const raw = await fsPromises.readFile(scoresPath, 'utf8').catch(() => null);
+  if (raw === null) return { scores: null, error: null };
+  try {
+    return { scores: validateArenaScores(JSON.parse(raw)), error: null };
+  } catch (err) {
+    return { scores: null, error: err instanceof Error ? err.message : 'scores.json không hợp lệ' };
+  }
+}
+
+async function buildArenaState(sync: WorkspaceSync): Promise<ArenaStatePayload> {
+  const sessions = new Map(sync.listSessions().map((s) => [s.filePath, s]));
+  const channels: ArenaChannelSnapshot[] = ARENA_CHANNELS.map((meta) => {
+    const doc = sync.getDocument(meta.filePath);
+    const listItem = sessions.get(meta.filePath);
+    return {
+      id: meta.id,
+      filePath: meta.filePath,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      team: meta.team,
+      exists: doc !== null,
+      messageCount: doc?.messages.length ?? 0,
+      updatedAt: listItem?.updatedAt ?? null,
+      messages: (doc?.messages ?? []).map((m) => ({
+        id: m.id,
+        author: m.author,
+        timestamp: m.timestamp,
+        arenaType: m.meta?.arenaType ?? 'NOTE',
+        content: m.content,
+        mentions: m.mentions,
+        fileRefs: m.fileRefs,
+      })),
+    };
+  });
+
+  const { scores, error } = await readArenaScoresReadOnly(sync.workspaceRoot);
+  return {
+    workspaceRoot: sync.workspaceRoot,
+    isArenaWorkspace: sync.isArenaWorkspace() || scores !== null,
+    channels,
+    scores,
+    scoresError: error,
+    totals: computeArenaScoreTotals(scores),
+  };
 }
 
 function isInsideDir(root: string, target: string): boolean {

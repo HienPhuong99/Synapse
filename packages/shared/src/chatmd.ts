@@ -1,4 +1,5 @@
 import yaml from 'js-yaml';
+import { formatArenaTimestamp, inferArenaTeam, isArenaCommsPath, parseArenaHeading } from './arena.js';
 import type {
   ActionItem,
   AgentConfig,
@@ -49,6 +50,10 @@ export function isChatMdFilename(fileNameOrPath: string): boolean {
   const normalized = fileNameOrPath.replace(/\\/g, '/').toLowerCase();
   const base = normalized.split('/').pop() ?? '';
   return base === 'chat.md' || base.endsWith('.chat.md');
+}
+
+export function isBoardFilePath(fileNameOrPath: string): boolean {
+  return isChatMdFilename(fileNameOrPath) || isArenaCommsPath(fileNameOrPath);
 }
 
 /**
@@ -182,6 +187,8 @@ interface RawHeadingMatch {
   target?: string;
   timestamp: string;
   headingSuffix?: string;
+  arenaType?: string;
+  firstLine?: string;
 }
 
 function parseMessageHeading(line: string, fallbackIndex: number): RawHeadingMatch | null {
@@ -275,12 +282,13 @@ function parseMessageBody(rawLines: string[], heading: RawHeadingMatch): ChatMes
     bodyText = bodyText.slice(thinkingMatch[0].length).trim();
   }
 
-  if (heading.headingSuffix || heading.target) {
+  if (heading.headingSuffix || heading.target || heading.arenaType) {
     meta = {
       id: meta?.id || heading.id,
       ...meta,
       headingSuffix: heading.headingSuffix ?? meta?.headingSuffix,
       target: heading.target ?? meta?.target,
+      arenaType: heading.arenaType ?? meta?.arenaType,
     };
   }
 
@@ -341,15 +349,77 @@ interface ScannedBlock {
   end: number;
 }
 
-function scanChatMd(raw: string) {
+function inferArenaAgents(messages: ChatMessage[]): AgentConfig[] {
+  const seen = new Map<string, AgentConfig>();
+  let idx = 0;
+  for (const m of messages) {
+    const id = m.author.toLowerCase();
+    if (seen.has(id)) continue;
+    const team = inferArenaTeam(m.author);
+    const color =
+      team === 'gemini'
+        ? '#38bdf8'
+        : team === 'claude'
+          ? '#fb923c'
+          : team === 'judge'
+            ? '#10b981'
+            : AGENT_COLORS[idx % AGENT_COLORS.length];
+    seen.set(
+      id,
+      normalizeAgent(
+        {
+          id,
+          name: m.author,
+          role:
+            team === 'gemini'
+              ? 'Team Gemini'
+              : team === 'claude'
+                ? 'Team Claude'
+                : team === 'judge'
+                  ? 'Product Owner'
+                  : 'Arena Participant',
+          provider: 'simulator',
+          model: 'arena-agent',
+          color,
+        },
+        idx++
+      )
+    );
+  }
+  return Array.from(seen.values());
+}
+
+function hasArenaHeadingOutsideFences(lines: string[]): boolean {
+  let activeFence: { char: string; len: number } | null = null;
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!activeFence) {
+        activeFence = { char: marker[0], len: marker.length };
+      } else if (activeFence.char === marker[0] && marker.length >= activeFence.len) {
+        activeFence = null;
+      }
+      continue;
+    }
+    if (!activeFence && parseArenaHeading(line, 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scanChatMd(raw: string, filePath = '') {
   const { hasFrontmatter, meta, body } = parseFrontmatter(raw);
   const text = raw.replace(/\r\n/g, '\n');
   const lines = body.split('\n');
 
-  // No frontmatter and no Synapse H2 messages → ZeroPort-style H3 thread chat.md
-  // (also for an empty template, so the first appended message uses the thread format).
+  // No frontmatter and no Synapse H2 messages → Arena Shared Markdown Bus or ZeroPort-style H3 thread chat.md
   const hasH2Msg = lines.some((l) => Boolean(parseMessageHeading(l, 1)));
-  const hasH3ThreadMsg = !hasFrontmatter && !hasH2Msg;
+  const isArenaFormat =
+    (filePath ? isArenaCommsPath(filePath) : false) ||
+    (!hasFrontmatter && !hasH2Msg && hasArenaHeadingOutsideFences(lines));
+  const hasH3ThreadMsg = !hasFrontmatter && !hasH2Msg && !isArenaFormat;
 
   const preambleLines: string[] = [];
   const blocks: ScannedBlock[] = [];
@@ -374,20 +444,38 @@ function scanChatMd(raw: string) {
     }
 
     if (!activeFence) {
-      const heading: RawHeadingMatch | null = hasH3ThreadMsg
-        ? line.startsWith('### ')
-          ? parseThreadH3Heading(line, blocks.length + (currentBlock ? 2 : 1))
-          : null
-        : line.startsWith('## ')
-          ? parseMessageHeading(line, blocks.length + (currentBlock ? 2 : 1))
-          : null;
+      let heading: RawHeadingMatch | null = null;
+      const nextIdx: number = blocks.length + (currentBlock ? 2 : 1);
+      if (isArenaFormat) {
+        const parsedArena = parseArenaHeading(line, nextIdx);
+        if (parsedArena) {
+          heading = {
+            id: parsedArena.id,
+            author: parsedArena.author,
+            timestamp: parsedArena.timestamp,
+            headingSuffix: parsedArena.arenaType,
+            arenaType: parsedArena.arenaType,
+            firstLine: parsedArena.firstLine,
+          };
+        }
+      } else if (hasH3ThreadMsg) {
+        heading = line.startsWith('### ') ? parseThreadH3Heading(line, nextIdx) : null;
+      } else {
+        heading = line.startsWith('## ') ? parseMessageHeading(line, nextIdx) : null;
+      }
 
       if (heading) {
         if (currentBlock) {
           currentBlock.end = lineStart;
           blocks.push(currentBlock);
         }
-        currentBlock = { heading, lines: [], start: lineStart, headingEnd: lineStart + line.length, end: text.length };
+        currentBlock = {
+          heading,
+          lines: heading.firstLine !== undefined ? [heading.firstLine] : [],
+          start: lineStart,
+          headingEnd: lineStart + line.length,
+          end: text.length,
+        };
         continue;
       }
     }
@@ -404,11 +492,39 @@ function scanChatMd(raw: string) {
   }
 
   const messages = blocks.map((b) => parseMessageBody(b.lines, b.heading));
-  return { text, hasFrontmatter, meta, preamble: preambleLines.join('\n').trim(), hasH3ThreadMsg, blocks, messages };
+  return {
+    text,
+    hasFrontmatter,
+    meta,
+    preamble: preambleLines.join('\n').trim(),
+    hasH3ThreadMsg,
+    isArenaFormat,
+    blocks,
+    messages,
+  };
 }
 
 export function parseChatMd(raw: string, filePath = ''): ChatDocument {
-  const { meta, preamble, hasH3ThreadMsg, messages } = scanChatMd(raw);
+  const { meta, preamble, hasH3ThreadMsg, isArenaFormat, messages } = scanChatMd(raw, filePath);
+
+  if (isArenaFormat) {
+    const h1Match = preamble.match(/^#\s+(.+)$/m);
+    const title = h1Match ? h1Match[1].trim() : filePath || 'AI Arena Comms';
+    const agents = meta.agents.length > 0 ? meta.agents : inferArenaAgents(messages);
+    return {
+      filePath: filePath.replace(/\\/g, '/'),
+      raw,
+      meta: {
+        ...meta,
+        schema: 'arena-md/v1',
+        title,
+        mode: 'manual',
+        agents,
+      },
+      preamble,
+      messages,
+    };
+  }
 
   if (hasH3ThreadMsg) {
     const h1Match = preamble.match(/^#\s+(.+)$/m);
@@ -503,11 +619,19 @@ function findBlockIndex(scan: ReturnType<typeof scanChatMd>, messageId: string):
   return idx;
 }
 
+function serializeArenaBlock(msg: ChatMessage): string {
+  const rawType = (msg.meta?.arenaType || msg.meta?.headingSuffix || 'PROPOSAL').trim().toUpperCase();
+  const ts = formatArenaTimestamp(msg.timestamp || new Date());
+  const content = (msg.content || '').trim();
+  return `[${ts}] [${msg.author}] [${rawType}] -> ${content}`;
+}
+
 export function appendMessageRaw(raw: string, msg: ChatMessage): string {
   const scan = scanChatMd(raw);
   return withEol(raw, (text) => {
     const head = text.trimEnd();
-    return `${head}${head ? '\n\n' : ''}${serializeBlock(msg, scan.hasH3ThreadMsg)}\n`;
+    const block = scan.isArenaFormat ? serializeArenaBlock(msg) : serializeBlock(msg, scan.hasH3ThreadMsg);
+    return `${head}${head ? '\n\n' : ''}${block}\n`;
   });
 }
 
