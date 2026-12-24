@@ -341,6 +341,20 @@ export function publishArenaScores(
   return publishFile(workspaceRoot, 'scores.json', message, async (_cwd, _tip, raw) => update(raw));
 }
 
+/**
+ * scores.json as last seen on the remote, or null without one. Verdicts apply to this version, so it is
+ * also the one to show: the local copy lags behind whenever it has edits git will not overwrite.
+ */
+export async function publishedArenaScores(workspaceRoot: string, remote = 'origin'): Promise<string | null> {
+  const cwd = path.resolve(workspaceRoot);
+  try {
+    const branch = assertValidBranch((await execGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout);
+    return await execGitRaw(cwd, ['cat-file', 'blob', `${trackingRef(remote, branch)}:scores.json`]);
+  } catch {
+    return null;
+  }
+}
+
 /** True when the workspace can publish, i.e. it is a git repo on a branch with this remote. */
 export async function canPublishArena(workspaceRoot: string, remote = 'origin'): Promise<boolean> {
   const ctx = await getGitContext(path.resolve(workspaceRoot), remote);

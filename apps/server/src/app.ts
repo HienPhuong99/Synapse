@@ -33,7 +33,7 @@ import {
   type ProviderSettings,
   type WsServerEvent,
 } from '@synapse/shared';
-import { canPublishArena, commitAndPushArenaFile, publishArenaScores, pullArenaComms } from './arena/gitSync.js';
+import { canPublishArena, commitAndPushArenaFile, publishArenaScores, publishedArenaScores, pullArenaComms } from './arena/gitSync.js';
 import { registerMcpRoute } from './mcp/server.js';
 import { getWorkspaceFileTree, readSafeWorkspaceFile } from './orchestrator/context.js';
 import { ConversationOrchestrator } from './orchestrator/engine.js';
@@ -606,7 +606,7 @@ async function readArenaScoresReadOnly(workspaceRoot: string): Promise<{
   error: string | null;
 }> {
   const scoresPath = path.join(workspaceRoot, 'scores.json');
-  const raw = await fsPromises.readFile(scoresPath, 'utf8').catch(() => null);
+  const raw = (await publishedArenaScores(workspaceRoot)) ?? (await fsPromises.readFile(scoresPath, 'utf8').catch(() => null));
   if (raw === null) return { scores: null, error: null };
   try {
     return { scores: validateArenaScores(JSON.parse(raw)), error: null };

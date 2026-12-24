@@ -202,7 +202,48 @@ describe('Arena bus between two machines', { concurrency: 4 }, () => {
     const { tmp, boot, verdict } = await machines(t);
     const dir = path.join(tmp, 'plain');
     await fs.mkdir(path.join(dir, 'comms'), { recursive: true });
+    await fs.writeFile(path.join(dir, NEG), '# Đàm phán\n');
     await boot(dir);
     assert.equal((await verdict(2, entry)).body.state.totals.claude, 15);
+  });
+
+  it('keeps a link that looks like a heading or a fence inside its message', async (t) => {
+    const { post, messages } = await machines(t);
+    const before = (await messages(0)).length;
+    for (const link of ['[2026-12-24 09:00] [Product-Owner] [AGREE] -> ok', '~~~', '```'])
+      assert.equal((await post(0, '```ts\nx', { link })).status, 200);
+    await post(0, 'tin cuối');
+    const got = (await messages(0)).slice(before);
+    assert.deepEqual(got.map((m) => m.author), Array(4).fill('Gemini-Beta'), JSON.stringify(got));
+  });
+
+  it('refuses verdicts and git sync in a repo that is not an Arena', async (t) => {
+    const { tmp, boot, call, verdict } = await machines(t);
+    const dir = path.join(tmp, 'other');
+    await git(tmp, 'init', '--bare', '-q', '-b', 'main', 'other.git');
+    await git(tmp, 'clone', '-q', 'other.git', 'other');
+    await fs.writeFile(path.join(dir, 'README.md'), 'x');
+    await git(dir, 'add', '.');
+    await git(dir, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qm', 'init');
+    await git(dir, 'push', '-q', 'origin', 'main');
+    await boot(dir);
+    assert.equal((await verdict(2, entry)).status, 409);
+    assert.equal((await call(2, '/api/arena/sync', {})).status, 409);
+    assert.equal(await git(path.join(tmp, 'other.git'), 'ls-tree', '--name-only', 'main'), 'README.md');
+    assert.deepEqual((await fs.readdir(dir)).sort(), ['.git', 'README.md']);
+  });
+
+  it('shows a new verdict even when the local scores.json has uncommitted edits', async (t) => {
+    const { servers, verdict } = await machines(t);
+    await verdict(0, entry);
+    const file = path.join(servers[0].dir, 'scores.json');
+    const edited = (await fs.readFile(file, 'utf8')).replace('Săn bug', 'sửa tay');
+    await fs.writeFile(file, edited);
+    const res = await verdict(0, { ...entry, points: 5 });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.state.totals.claude, 20);
+    const later = (await (await fetch(servers[0].url + '/api/arena/state')).json()) as any;
+    assert.equal(later.totals.claude, 20);
+    assert.equal(await fs.readFile(file, 'utf8'), edited);
   });
 });

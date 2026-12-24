@@ -74,31 +74,24 @@ export function stripCodeForMentions(markdown: string): string {
   return withoutDetails.replace(/`[^`\n]+`/g, '');
 }
 
-function removeFencedCodeBlocks(markdown: string): string {
-  const lines = markdown.split(/\r?\n/);
-  const kept: string[] = [];
-  let activeFence: { char: string; len: number } | null = null;
+/** Fence rule for chat.md files. Looser than nextArenaFence, so existing chats keep splitting the way they always did. */
+function nextChatFence(line: string, active: ArenaFence): ArenaFence {
+  const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+  if (!marker) return active;
+  if (!active) return { char: marker[0], len: marker.length };
+  return active.char === marker[0] && marker.length >= active.len ? null : active;
+}
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0];
-      const len = marker.length;
-      if (!activeFence) {
-        activeFence = { char, len };
-        continue;
-      }
-      if (activeFence.char === char && len >= activeFence.len) {
-        activeFence = null;
-        continue;
-      }
-    }
-    if (!activeFence) {
-      kept.push(line);
-    }
-  }
-  return kept.join('\n');
+function removeFencedCodeBlocks(markdown: string): string {
+  let fence: ArenaFence = null;
+  return markdown
+    .split(/\r?\n/)
+    .filter((line) => {
+      const before = fence;
+      fence = nextChatFence(line, fence);
+      return !before && !fence;
+    })
+    .join('\n');
 }
 
 export function extractMentions(markdown: string): string[] {
@@ -430,7 +423,7 @@ function scanChatMd(raw: string, filePath = '') {
   for (const line of lines) {
     const lineStart = offset;
     offset += line.length + 1;
-    activeFence = nextArenaFence(line, activeFence);
+    activeFence = (isArenaFormat ? nextArenaFence : nextChatFence)(line, activeFence);
 
     if (!activeFence) {
       let heading: RawHeadingMatch | null = null;

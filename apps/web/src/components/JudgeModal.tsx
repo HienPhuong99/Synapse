@@ -40,7 +40,10 @@ export function JudgeModal({ scores, onClose }: { scores: ArenaScoresData | null
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
 
-  useEffect(() => dialog.current?.showModal(), []);
+  useEffect(() => {
+    // StrictMode runs this twice, and showModal() may throw on a dialog that is already open.
+    if (!dialog.current?.open) dialog.current?.showModal();
+  }, []);
 
   const submit = async (verdict: ArenaVerdict, done: string) => {
     setBusy(true);

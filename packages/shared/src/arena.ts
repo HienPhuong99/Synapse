@@ -235,12 +235,13 @@ export function formatArenaTimestamp(dateOrIso?: Date | string): string {
 
 export type ArenaFence = { char: string; len: number } | null;
 
-/** Fence state after `line`. Every reader and writer of a channel must agree on this. */
+/** Fence state after `line`, as CommonMark has it. Every reader and writer of a channel must agree on this. */
 export function nextArenaFence(line: string, active: ArenaFence): ArenaFence {
-  const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+  const [, marker, rest] = line.match(/^\s*(`{3,}|~{3,})([^]*)$/) ?? [];
   if (!marker) return active;
-  if (!active) return { char: marker[0], len: marker.length };
-  return active.char === marker[0] && marker.length >= active.len ? null : active;
+  // "```code```" on one line is inline code, not an opening fence.
+  if (!active) return marker[0] === '`' && rest.includes('`') ? null : { char: marker[0], len: marker.length };
+  return active.char === marker[0] && marker.length >= active.len && !rest.trim() ? null : active;
 }
 
 /**
@@ -310,18 +311,22 @@ export function formatArenaMessage(input: ArenaMessageInput): string {
     throw new Error(`Invalid Arena message type: "${input.type}"`);
   }
 
-  const content = input.content.replace(/\r\n/g, '\n').trim();
+  // A lone \r or a Unicode line separator would be a line break to some readers and not to others.
+  const content = input.content.replace(/\r\n?|[\u2028\u2029]/g, '\n').trim();
   if (!content) {
     throw new Error('Arena message content must not be empty');
   }
 
   const ts = formatArenaTimestamp(input.timestamp);
-  const link = input.link?.replace(/[\r\n]+/g, ' ').trim();
+  const link = input.link?.replace(/[\r\n\u2028\u2029]+/g, ' ').trim();
   const safe = sanitizeArenaBody(content);
   const endsInFence = nextArenaFence(safe.slice(safe.lastIndexOf('\n') + 1), null) !== null;
-  const body = link ? `${safe}${endsInFence ? '\n\n' : ' — '}${link}` : safe;
+  // The link can land on a line of its own, so it needs the same treatment as the body.
+  const body = link ? sanitizeArenaBody(`${safe}${endsInFence ? '\n\n' : ' — '}${link}`) : safe;
 
-  return `[${ts}] [${agent}] [${type}] ->${body.startsWith('\n') ? '' : ' '}${body}`;
+  const message = `[${ts}] [${agent}] [${type}] ->${body.startsWith('\n') ? '' : ' '}${body}`;
+  if (!ARENA_HEADING_RE.test(message.split('\n', 1)[0])) throw new Error(`Invalid Arena timestamp: "${input.timestamp}"`);
+  return message;
 }
 
 export function appendArenaMessageRaw(raw: string, input: ArenaMessageInput): string {

@@ -217,8 +217,15 @@ export class WorkspaceSync extends EventEmitter {
     throw Object.assign(new Error('Kênh Arena chỉ cho ghi nối: không sửa hay xoá tin đã gửi.'), { statusCode: 409 });
   }
 
+  /** Git sync and verdicts push to the workspace's remote, so they must never run in an unrelated repo. */
+  private assertArenaWorkspace(): void {
+    if (this.isArenaWorkspace()) return;
+    throw Object.assign(new Error('Workspace này không phải AI Arena (không có kênh nào trong comms/).'), { statusCode: 409 });
+  }
+
   /** Runs `task` while no one can write the Arena channels through this server. */
-  lockArenaChannels<T>(task: () => Promise<T>): Promise<T> {
+  async lockArenaChannels<T>(task: () => Promise<T>): Promise<T> {
+    this.assertArenaWorkspace();
     return ARENA_CHANNELS.reduceRight<() => Promise<T>>(
       (inner, ch) => () => this.writeQueue.enqueue(this.resolveSafe(ch.filePath), inner),
       task
@@ -226,6 +233,7 @@ export class WorkspaceSync extends EventEmitter {
   }
 
   async updateScores(update: (raw: string | null) => string): Promise<void> {
+    this.assertArenaWorkspace();
     const absPath = this.resolveSafe('scores.json');
     await this.writeQueue.enqueue(absPath, async () => {
       await this.writeQueue.writeAtomic(absPath, update(await fs.readFile(absPath, 'utf8').catch(() => null)));
