@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderGit2, RefreshCw, Settings } from 'lucide-react';
+import { FolderGit2, LayoutGrid, RefreshCw, Settings, Trophy } from 'lucide-react';
 import { useSynapseStore } from '../store/useSynapseStore.ts';
 import {
   applyClearPercent,
@@ -31,7 +31,8 @@ function formatClock(now: Date): string {
 }
 
 export function TopMenubar({ onSwitchWorkspace, onOpenSettings }: TopMenubarProps) {
-  const { workspaceRoot, wsConnected, loadWorkspace } = useSynapseStore();
+  const { workspaceRoot, wsConnected, loadWorkspace, viewMode, setViewMode, arenaState } = useSynapseStore();
+  const arenaTotalMsgs = arenaState?.channels.reduce((sum, c) => sum + c.messageCount, 0) ?? 0;
   const [theme, setTheme] = useState<ThemeMode>(() => getCurrentTheme());
   const [clearPercent, setClearPercent] = useState<number>(() => getCurrentClearPercent());
   const [clearOpen, setClearOpen] = useState(false);
@@ -156,6 +157,54 @@ export function TopMenubar({ onSwitchWorkspace, onOpenSettings }: TopMenubarProp
         >
           <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
+
+        {/* Segmented Mode Toggle: Workspace vs Arena Spectator */}
+        <div
+          role="tablist"
+          aria-label="Chế độ hiển thị"
+          className="inline-flex h-7 items-center rounded-full border border-[var(--edge)] bg-[var(--glass-2)] p-0.5 text-[11.5px]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'workspace'}
+            onClick={() => setViewMode('workspace')}
+            className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 font-medium transition-colors ${
+              viewMode === 'workspace'
+                ? 'bg-[var(--btn)] text-[var(--btn-ink)] shadow-sm'
+                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <LayoutGrid className="h-3 w-3" strokeWidth={1.7} />
+            <span className="hidden md:inline">Workspace</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'arena'}
+            onClick={() => setViewMode('arena')}
+            className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 font-medium transition-colors ${
+              viewMode === 'arena'
+                ? 'bg-[var(--btn)] text-[var(--btn-ink)] shadow-sm'
+                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+            }`}
+            title="Chế độ xem trực tiếp AI Arena (3 cột)"
+          >
+            <Trophy className="h-3 w-3" strokeWidth={1.7} />
+            <span>Arena</span>
+            {arenaState?.isArenaWorkspace && arenaTotalMsgs > 0 && (
+              <span
+                className={`ml-0.5 rounded-full px-1.5 py-0 font-mono text-[10px] tabular-nums ${
+                  viewMode === 'arena'
+                    ? 'bg-white/20 text-[var(--btn-ink)]'
+                    : 'bg-[var(--accent)]/15 text-[var(--accent)]'
+                }`}
+              >
+                {arenaTotalMsgs}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Right: Status, Clock, Settings, Clearness, Day/Night Toggle */}

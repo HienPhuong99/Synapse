@@ -1,5 +1,8 @@
 import type {
   AgentConfig,
+  ArenaChannelId,
+  ArenaMessageType,
+  ArenaStatePayload,
   ChatDocument,
   FileTreeNode,
   GitDiffPayload,
@@ -142,6 +145,35 @@ export const api = {
     requestJson<ProviderSettings>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
+    }),
+
+  getArenaState: () => requestJson<ArenaStatePayload>('/api/arena/state'),
+
+  postArenaMessage: (payload: {
+    channel: ArenaChannelId;
+    agent: string;
+    type: ArenaMessageType;
+    content: string;
+    link?: string;
+    gitSync?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      gitSync?: { ok: boolean; committed: boolean; pushed: boolean; commitSha?: string; error?: string; detail?: string };
+      state: ArenaStatePayload;
+    }>('/api/arena/messages', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncArena: (remote = 'origin') =>
+    requestJson<{
+      ok: boolean;
+      pull: { ok: boolean; synced: boolean; branch?: string; remote?: string; error?: string; detail?: string };
+      state: ArenaStatePayload;
+    }>('/api/arena/sync', {
+      method: 'POST',
+      body: JSON.stringify({ remote }),
     }),
 };
 

@@ -89,6 +89,7 @@ export interface MessageMeta {
   error?: string;
   headingSuffix?: string;
   target?: string;
+  arenaType?: string;
 }
 
 export interface ChatMessage {
