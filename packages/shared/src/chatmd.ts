@@ -1,5 +1,13 @@
 import yaml from 'js-yaml';
-import { formatArenaTimestamp, inferArenaTeam, isArenaCommsPath, parseArenaHeading } from './arena.js';
+import {
+  formatArenaMessage,
+  inferArenaTeam,
+  isArenaCommsPath,
+  isValidArenaMessageType,
+  nextArenaFence,
+  parseArenaHeading,
+  type ArenaFence,
+} from './arena.js';
 import type {
   ActionItem,
   AgentConfig,
@@ -66,31 +74,24 @@ export function stripCodeForMentions(markdown: string): string {
   return withoutDetails.replace(/`[^`\n]+`/g, '');
 }
 
-function removeFencedCodeBlocks(markdown: string): string {
-  const lines = markdown.split(/\r?\n/);
-  const kept: string[] = [];
-  let activeFence: { char: string; len: number } | null = null;
+/** Fence rule for chat.md files. Looser than nextArenaFence, so existing chats keep splitting the way they always did. */
+function nextChatFence(line: string, active: ArenaFence): ArenaFence {
+  const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+  if (!marker) return active;
+  if (!active) return { char: marker[0], len: marker.length };
+  return active.char === marker[0] && marker.length >= active.len ? null : active;
+}
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0];
-      const len = marker.length;
-      if (!activeFence) {
-        activeFence = { char, len };
-        continue;
-      }
-      if (activeFence.char === char && len >= activeFence.len) {
-        activeFence = null;
-        continue;
-      }
-    }
-    if (!activeFence) {
-      kept.push(line);
-    }
-  }
-  return kept.join('\n');
+function removeFencedCodeBlocks(markdown: string): string {
+  let fence: ArenaFence = null;
+  return markdown
+    .split(/\r?\n/)
+    .filter((line) => {
+      const before = fence;
+      fence = nextChatFence(line, fence);
+      return !before && !fence;
+    })
+    .join('\n');
 }
 
 export function extractMentions(markdown: string): string[] {
@@ -390,18 +391,9 @@ function inferArenaAgents(messages: ChatMessage[]): AgentConfig[] {
 }
 
 function hasArenaHeadingOutsideFences(lines: string[]): boolean {
-  let activeFence: { char: string; len: number } | null = null;
+  let activeFence: ArenaFence = null;
   for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!activeFence) {
-        activeFence = { char: marker[0], len: marker.length };
-      } else if (activeFence.char === marker[0] && marker.length >= activeFence.len) {
-        activeFence = null;
-      }
-      continue;
-    }
+    activeFence = nextArenaFence(line, activeFence);
     if (!activeFence && parseArenaHeading(line, 1)) {
       return true;
     }
@@ -425,23 +417,13 @@ function scanChatMd(raw: string, filePath = '') {
   const blocks: ScannedBlock[] = [];
 
   let currentBlock: ScannedBlock | null = null;
-  let activeFence: { char: string; len: number } | null = null;
+  let activeFence: ArenaFence = null;
   let offset = text.length - body.length;
 
   for (const line of lines) {
     const lineStart = offset;
     offset += line.length + 1;
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0];
-      const len = marker.length;
-      if (!activeFence) {
-        activeFence = { char, len };
-      } else if (activeFence.char === char && len >= activeFence.len) {
-        activeFence = null;
-      }
-    }
+    activeFence = (isArenaFormat ? nextArenaFence : nextChatFence)(line, activeFence);
 
     if (!activeFence) {
       let heading: RawHeadingMatch | null = null;
@@ -620,14 +602,18 @@ function findBlockIndex(scan: ReturnType<typeof scanChatMd>, messageId: string):
 }
 
 function serializeArenaBlock(msg: ChatMessage): string {
-  const rawType = (msg.meta?.arenaType || msg.meta?.headingSuffix || 'PROPOSAL').trim().toUpperCase();
-  const ts = formatArenaTimestamp(msg.timestamp || new Date());
-  const content = (msg.content || '').trim();
-  return `[${ts}] [${msg.author}] [${rawType}] -> ${content}`;
+  const type = (msg.meta?.arenaType || msg.meta?.headingSuffix || '').trim().toUpperCase();
+  return formatArenaMessage({
+    agent: msg.author,
+    type: isValidArenaMessageType(type) ? type : 'PROPOSAL',
+    timestamp: msg.timestamp || undefined,
+    content: msg.content,
+  });
 }
 
-export function appendMessageRaw(raw: string, msg: ChatMessage): string {
-  const scan = scanChatMd(raw);
+/** Pass `filePath` so an Arena channel with no messages yet still gets the Arena format. */
+export function appendMessageRaw(raw: string, msg: ChatMessage, filePath = ''): string {
+  const scan = scanChatMd(raw, filePath);
   return withEol(raw, (text) => {
     const head = text.trimEnd();
     const block = scan.isArenaFormat ? serializeArenaBlock(msg) : serializeBlock(msg, scan.hasH3ThreadMsg);

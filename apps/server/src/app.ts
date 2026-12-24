@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
@@ -8,13 +9,16 @@ import type { WebSocket } from 'ws';
 import {
   ARENA_CHANNELS,
   appendArenaMessageRaw,
+  applyArenaVerdict,
   compactChatMdRaw,
   computeArenaScoreTotals,
+  createDefaultArenaScores,
   extractInsights,
   getArenaChannelMeta,
   isArenaCommsPath,
   isValidArenaAgent,
   isValidArenaMessageType,
+  parseArenaVerdict,
   resolveArenaChannel,
   serializeChatMd,
   validateArenaScores,
@@ -29,7 +33,7 @@ import {
   type ProviderSettings,
   type WsServerEvent,
 } from '@synapse/shared';
-import { commitAndPushArenaFile, pullArenaComms } from './arena/gitSync.js';
+import { canPublishArena, commitAndPushArenaFile, publishArenaScores, publishedArenaScores, pullArenaComms } from './arena/gitSync.js';
 import { registerMcpRoute } from './mcp/server.js';
 import { getWorkspaceFileTree, readSafeWorkspaceFile } from './orchestrator/context.js';
 import { ConversationOrchestrator } from './orchestrator/engine.js';
@@ -219,14 +223,6 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
     const channelMeta = getArenaChannelMeta(channelId);
     const shouldSync = Boolean(body.gitSync);
 
-    if (shouldSync) {
-      const pullRes = await pullArenaComms(sync.workspaceRoot);
-      if (!pullRes.ok) {
-        return reply.code(409).send({ error: pullRes.error, detail: pullRes.detail, state: await buildArenaState(sync) });
-      }
-      await sync.reloadArenaChannels();
-    }
-
     const exists = sync.getDocument(channelMeta.filePath) !== null;
     if (!exists) {
       return reply.code(404).send({ error: `Không tìm thấy file kênh ${channelMeta.filePath} trong workspace hiện tại.` });
@@ -242,12 +238,15 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
     );
 
     const gitSyncResult = shouldSync
-      ? await commitAndPushArenaFile(
-          sync.workspaceRoot,
-          channelMeta.filePath,
-          `comms(${agent.toLowerCase()}): ${rawType} in ${channelMeta.id}`
+      ? await sync.lockArenaChannels(() =>
+          commitAndPushArenaFile(
+            sync.workspaceRoot,
+            channelMeta.filePath,
+            `comms(${agent.toLowerCase()}): ${rawType} in ${channelMeta.id}`
+          )
         )
       : undefined;
+    if (shouldSync) await sync.reloadArenaChannels();
 
     return {
       ok: gitSyncResult ? gitSyncResult.ok : true,
@@ -258,7 +257,7 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
 
   app.post<{ Body: { remote?: string } }>('/api/arena/sync', async (req) => {
     const remote = typeof req.body?.remote === 'string' && req.body.remote.trim() ? req.body.remote.trim() : 'origin';
-    const pull = await pullArenaComms(sync.workspaceRoot, remote);
+    const pull = await sync.lockArenaChannels(() => pullArenaComms(sync.workspaceRoot, remote));
     if (pull.ok) {
       await sync.reloadArenaChannels();
     }
@@ -267,6 +266,45 @@ export async function createSynapseServer(options: CreateServerOptions): Promise
       pull,
       state: await buildArenaState(sync),
     };
+  });
+
+  // Rule C3: only the Product Owner scores. This route has no MCP tool on purpose, so agents are never offered it.
+  // ponytail: any local process can still call it, as it can edit scores.json; add a PIN if that stops being fine.
+  app.post('/api/arena/verdict', async (req, reply) => {
+    let verdict: ReturnType<typeof parseArenaVerdict>;
+    try {
+      verdict = parseArenaVerdict(req.body);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    const id = randomUUID();
+    const update = (raw: string | null) => {
+      const scores = raw === null ? createDefaultArenaScores() : validateArenaScores(JSON.parse(raw));
+      return `${JSON.stringify(applyArenaVerdict(scores, verdict, id), null, 2)}\n`;
+    };
+    const label =
+      verdict.action === 'entry'
+        ? `${verdict.points > 0 ? '+' : ''}${verdict.points} ${verdict.team}: ${verdict.reason}`
+        : verdict.action === 'round'
+          ? `${verdict.winner} wins the round`
+          : 'undo an entry';
+
+    let gitSync: Awaited<ReturnType<typeof publishArenaScores>> | undefined;
+    try {
+      if (await canPublishArena(sync.workspaceRoot)) {
+        gitSync = await sync.lockArenaChannels(() =>
+          publishArenaScores(sync.workspaceRoot, `scores(product-owner): ${label}`, update)
+        );
+        if (!gitSync.ok) return reply.code(409).send({ error: `${gitSync.error} Điểm chưa được ghi. ${gitSync.detail ?? ''}`.trim() });
+        await sync.reloadArenaChannels();
+      } else {
+        await sync.updateScores(update);
+      }
+    } catch (err) {
+      return reply.code(409).send({ error: `Điểm chưa được ghi: ${(err as Error).message}` });
+    }
+    broadcast({ type: 'arena:scores' });
+    return { ok: true, gitSync, state: await buildArenaState(sync) };
   });
 
   app.get<{ Querystring: { path?: string } }>('/api/sessions/doc', async (req, reply) => {
@@ -568,7 +606,7 @@ async function readArenaScoresReadOnly(workspaceRoot: string): Promise<{
   error: string | null;
 }> {
   const scoresPath = path.join(workspaceRoot, 'scores.json');
-  const raw = await fsPromises.readFile(scoresPath, 'utf8').catch(() => null);
+  const raw = (await publishedArenaScores(workspaceRoot)) ?? (await fsPromises.readFile(scoresPath, 'utf8').catch(() => null));
   if (raw === null) return { scores: null, error: null };
   try {
     return { scores: validateArenaScores(JSON.parse(raw)), error: null };

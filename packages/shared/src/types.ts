@@ -200,6 +200,7 @@ export type WsServerEvent =
     }
   | { type: 'session:updated'; document: ChatDocument; insights: InsightsSummary; source: 'watcher' | 'server' }
   | { type: 'session:removed'; filePath: string }
+  | { type: 'arena:scores' }
   | { type: 'agent:state'; filePath: string; agentId: string; state: AgentRuntimeState; detail?: string }
   | { type: 'stream:start'; stream: EphemeralStreamState }
   | { type: 'stream:delta'; filePath: string; messageId: string; deltaContent?: string; deltaThinking?: string }

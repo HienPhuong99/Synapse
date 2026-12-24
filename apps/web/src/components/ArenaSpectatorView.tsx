@@ -7,6 +7,7 @@ import {
   ChevronUp,
   FileCode2,
   FolderGit2,
+  Gavel,
   GitPullRequest,
   MessageSquarePlus,
   Search,
@@ -24,6 +25,7 @@ import {
 } from '@synapse/shared';
 import { highlightLanguages } from '../lib/highlightLanguages.ts';
 import { useSynapseStore } from '../store/useSynapseStore.ts';
+import { JudgeModal } from './JudgeModal.tsx';
 
 interface ArenaSpectatorViewProps {
   onSwitchWorkspace: () => void;
@@ -83,7 +85,7 @@ function typeBadgeClass(arenaType: string): string {
   if (t.includes('AGREE') || t.includes('DONE')) {
     return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35';
   }
-  if (t.includes('DISPUTE')) {
+  if (t.includes('DISPUTE') || t.includes('BLOCKER')) {
     return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
   }
   if (t.includes('PROPOSAL')) {
@@ -286,6 +288,7 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
   const [mobileTab, setMobileTab] = useState<ArenaChannelId>('negotiation');
 
   const [composerOpen, setComposerOpen] = useState(false);
+  const [judgeOpen, setJudgeOpen] = useState(false);
   const [channel, setChannel] = useState<ArenaChannelId>('negotiation');
   const [agent, setAgent] = useState('Product-Owner');
   const [msgType, setMsgType] = useState<ArenaMessageType>('TASK');
@@ -346,7 +349,7 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
       {/* Control Strip & Read-Only Scoreboard */}
       <div className="glass flex shrink-0 flex-col gap-2.5 rounded-[20px] px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Scoreboard Banner (read-only per Rule C3; PO Judge Button lands in v2) */}
+          {/* Scoreboard Banner (read-only; only the Judge dialog below changes it) */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--edge)] bg-[var(--glass-2)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)]">
               <span
@@ -359,7 +362,7 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
 
             <div
               className="inline-flex items-center gap-2.5 rounded-full border border-[var(--edge)] bg-[var(--glass-2)] px-3 py-1 font-mono text-[11.5px] tabular-nums"
-              title="Điểm số đọc trực tiếp từ scores.json (read-only ở v1 — Judge Button sẽ bổ sung ở v2)"
+              title="Điểm số đọc trực tiếp từ scores.json"
             >
               <span className="font-semibold text-sky-600 dark:text-sky-300">
                 Gemini {geminiScore}đ · {geminiElo}
@@ -416,11 +419,22 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
               disabled={arenaSyncing}
               onClick={() => void syncArena()}
               className="glass-btn inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium text-[var(--ink)] disabled:opacity-60"
-              title="Kéo tin nhắn mới nhất từ origin bằng git pull --rebase --autostash"
+              title="Kéo tin nhắn mới nhất từ origin về, tin chưa đẩy ở máy này được giữ nguyên"
             >
               <GitPullRequest className={`h-3.5 w-3.5 text-[var(--accent)] ${arenaSyncing ? 'animate-pulse' : ''}`} />
               Git Pull
             </button>
+
+            {arenaState?.isArenaWorkspace && (
+              <button
+                type="button"
+                onClick={() => setJudgeOpen(true)}
+                className="glass-btn inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium text-[var(--ink)]"
+              >
+                <Gavel className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Phán quyết
+              </button>
+            )}
 
             <button
               type="button"
@@ -456,9 +470,6 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
             })}
           </div>
 
-          <span className="hidden text-[10.5px] text-[var(--ink-3)] xl:inline">
-            Judge Button &amp; cập nhật điểm trực tiếp sẽ mở ở v2 (chỉ Product Owner)
-          </span>
         </div>
 
         {arenaNotice && (
@@ -517,6 +528,8 @@ export function ArenaSpectatorView({ onSwitchWorkspace }: ArenaSpectatorViewProp
           </div>
         ))}
       </div>
+
+      {judgeOpen && <JudgeModal scores={arenaState?.scores ?? null} onClose={() => setJudgeOpen(false)} />}
 
       {/* Collapsible Quick Composer */}
       {composerOpen && (

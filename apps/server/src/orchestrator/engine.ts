@@ -601,7 +601,7 @@ export class ConversationOrchestrator {
           mentions,
           fileRefs: Array.from(new Set([...fileExcerpts.map((f) => f.path), ...extractFileRefs(finalContent)])),
         };
-        return appendMessageRaw(raw, newMessage);
+        return appendMessageRaw(raw, newMessage, filePath);
       });
 
       if (agent.worktree && this.worktrees) {
@@ -646,7 +646,7 @@ export class ConversationOrchestrator {
             mentions: extractMentions(streamedContent),
             fileRefs: extractFileRefs(streamedContent),
           };
-          return appendMessageRaw(raw, partialMsg);
+          return appendMessageRaw(raw, partialMsg, filePath);
         });
       }
 
@@ -689,7 +689,7 @@ export class ConversationOrchestrator {
         content: trimmed,
         mentions: extractMentions(trimmed),
         fileRefs: extractFileRefs(trimmed),
-      });
+      }, filePath);
     });
 
     if (autoRun && !this.activeRuns.has(filePath)) {

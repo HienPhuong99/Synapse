@@ -300,6 +300,10 @@ export const useSynapseStore = create<SynapseStore>((set, get) => ({
         }
         break;
       }
+      case 'arena:scores': {
+        void get().loadArenaState(false);
+        break;
+      }
       case 'session:removed': {
         const { activePath, sessions } = get();
         const remaining = sessions.filter((s) => s.filePath !== event.filePath);

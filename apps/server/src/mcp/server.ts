@@ -141,7 +141,7 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
         file: fileArg,
         channel: arenaChannelEnum.optional().describe('Optional Arena comms channel (overrides file)'),
         arena_type: arenaTypeEnum.optional().describe('Arena message type when writing to comms/*.md'),
-        git_sync: z.boolean().default(false).describe('Pull before append, then commit & push Arena comms file'),
+        git_sync: z.boolean().default(false).describe('Also push this message to the git remote'),
       },
     },
     async ({ agent, body, to, status, file, channel, arena_type, git_sync }) => {
@@ -151,11 +151,6 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
       }
 
       if (isArenaCommsPath(target)) {
-        if (git_sync) {
-          const pullRes = await pullArenaComms(sync.workspaceRoot);
-          if (!pullRes.ok) return { ...text(pullRes), isError: true };
-          await sync.reloadArenaChannels();
-        }
         const type: ArenaMessageType = arena_type ?? 'PROPOSAL';
         const doc = await sync.patchRaw(target, (raw) =>
           appendArenaMessageRaw(raw, {
@@ -165,11 +160,10 @@ function buildServer(sync: WorkspaceSync, claims: ClaimStore): McpServer {
           })
         );
         if (git_sync) {
-          const pushRes = await commitAndPushArenaFile(
-            sync.workspaceRoot,
-            target,
-            `comms(${agent.toLowerCase()}): ${type} via MCP`
+          const pushRes = await sync.lockArenaChannels(() =>
+            commitAndPushArenaFile(sync.workspaceRoot, target, `comms(${agent.toLowerCase()}): ${type} via MCP`)
           );
+          await sync.reloadArenaChannels();
           return {
             ...text({ file: doc.filePath, total: doc.messages.length, gitSync: pushRes }),
             isError: !pushRes.ok,
@@ -238,7 +232,7 @@ function buildArenaMcpServer(sync: WorkspaceSync): McpServer {
     },
     async ({ channel, last, git_pull }) => {
       if (git_pull) {
-        const pullRes = await pullArenaComms(sync.workspaceRoot);
+        const pullRes = await sync.lockArenaChannels(() => pullArenaComms(sync.workspaceRoot));
         if (!pullRes.ok) return { ...text(pullRes), isError: true };
         await sync.reloadArenaChannels();
       }
@@ -267,25 +261,19 @@ function buildArenaMcpServer(sync: WorkspaceSync): McpServer {
         type: arenaTypeEnum.default('PROPOSAL'),
         content: z.string().min(1),
         link: z.string().max(300).optional(),
-        git_sync: z.boolean().default(false).describe('Pull --rebase before append, then commit & push ONLY this channel file'),
+        git_sync: z.boolean().default(false).describe('Also push this message, and only this channel file, to the git remote'),
       },
     },
     async ({ channel, agent, type, content, link, git_sync }) => {
       const meta = getArenaChannelMeta(channel);
-      if (git_sync) {
-        const pullRes = await pullArenaComms(sync.workspaceRoot);
-        if (!pullRes.ok) return { ...text(pullRes), isError: true };
-        await sync.reloadArenaChannels();
-      }
       const doc = await sync.patchRaw(meta.filePath, (raw) =>
         appendArenaMessageRaw(raw, { agent, type, content, link })
       );
       if (git_sync) {
-        const pushRes = await commitAndPushArenaFile(
-          sync.workspaceRoot,
-          meta.filePath,
-          `comms(${agent.toLowerCase()}): ${type} in ${meta.id}`
+        const pushRes = await sync.lockArenaChannels(() =>
+          commitAndPushArenaFile(sync.workspaceRoot, meta.filePath, `comms(${agent.toLowerCase()}): ${type} in ${meta.id}`)
         );
+        await sync.reloadArenaChannels();
         return {
           ...text({ channel: meta.id, filePath: meta.filePath, total: doc.messages.length, gitSync: pushRes }),
           isError: !pushRes.ok,
@@ -298,13 +286,13 @@ function buildArenaMcpServer(sync: WorkspaceSync): McpServer {
   server.registerTool(
     'sync_arena',
     {
-      description: 'Pull latest AI Arena comms channels safely via git pull --rebase --autostash.',
+      description: 'Pull latest AI Arena comms channels from the git remote. Messages not pushed yet are kept.',
       inputSchema: {
         remote: z.string().regex(/^[A-Za-z0-9._-]+$/).default('origin'),
       },
     },
     async ({ remote }) => {
-      const pullRes = await pullArenaComms(sync.workspaceRoot, remote);
+      const pullRes = await sync.lockArenaChannels(() => pullArenaComms(sync.workspaceRoot, remote));
       const reloaded = pullRes.ok ? await sync.reloadArenaChannels() : [];
       return {
         ...text({ ...pullRes, reloadedChannels: reloaded.map((d) => d.filePath) }),
