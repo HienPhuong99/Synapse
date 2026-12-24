@@ -3,6 +3,7 @@ import type {
   ArenaChannelId,
   ArenaMessageType,
   ArenaStatePayload,
+  ArenaVerdict,
   ChatDocument,
   FileTreeNode,
   GitDiffPayload,
@@ -23,8 +24,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error || `HTTP ${res.status}`);
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    // Fastify puts the reason in `message` and only the status name in `error`.
+    throw new Error(body.message || body.error || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
@@ -164,6 +166,12 @@ export const api = {
     }>('/api/arena/messages', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  postArenaVerdict: (verdict: ArenaVerdict) =>
+    requestJson<{ ok: boolean; gitSync?: { commitSha?: string; detail?: string }; state: ArenaStatePayload }>('/api/arena/verdict', {
+      method: 'POST',
+      body: JSON.stringify(verdict),
     }),
 
   syncArena: (remote = 'origin') =>

@@ -42,6 +42,7 @@ export const ARENA_MESSAGE_TYPES = [
   'AGREE',
   'HANDOFF',
   'DONE',
+  'BLOCKER',
 ] as const;
 
 export type ArenaMessageType = (typeof ARENA_MESSAGE_TYPES)[number];
@@ -232,6 +233,72 @@ export function formatArenaTimestamp(dateOrIso?: Date | string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+export type ArenaFence = { char: string; len: number } | null;
+
+/** Fence state after `line`. Every reader and writer of a channel must agree on this. */
+export function nextArenaFence(line: string, active: ArenaFence): ArenaFence {
+  const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+  if (!marker) return active;
+  if (!active) return { char: marker[0], len: marker.length };
+  return active.char === marker[0] && marker.length >= active.len ? null : active;
+}
+
+/**
+ * Makes a body safe to append: a quoted heading stays text instead of becoming a message
+ * from someone else, and an unclosed code fence cannot hide the messages after it.
+ */
+export function sanitizeArenaBody(content: string): string {
+  let fence: ArenaFence = null;
+  const lines = content.split('\n').map((line) => {
+    fence = nextArenaFence(line, fence);
+    return !fence && ARENA_HEADING_RE.test(line) ? `\\${line}` : line;
+  });
+  const open = fence as ArenaFence;
+  if (open) lines.push(open.char.repeat(open.len));
+  // The parser does not look for a fence on the heading line, so a body must not open one there.
+  return nextArenaFence(lines[0], null) ? `\n${lines.join('\n')}` : lines.join('\n');
+}
+
+/** Splits channel text into its preamble and verbatim messages. */
+export function splitArenaBlocks(raw: string): { preamble: string; blocks: string[] } {
+  const preamble: string[] = [];
+  const blocks: string[][] = [];
+  let fence: ArenaFence = null;
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    fence = nextArenaFence(line, fence);
+    if (!fence && ARENA_HEADING_RE.test(line)) blocks.push([line]);
+    else (blocks.at(-1) ?? preamble).push(line);
+  }
+  return { preamble: preamble.join('\n').trim(), blocks: blocks.map((b) => b.join('\n').trim()) };
+}
+
+/** The text `next` adds after `prev`, or null when `next` changes anything `prev` already said. */
+export function arenaAppendedText(prev: string, next: string): string | null {
+  const norm = (s: string) => s.replace(/\r\n/g, '\n').trimEnd();
+  const [p, n] = [norm(prev), norm(next)];
+  if (!n.startsWith(p)) return null;
+  const tail = n.slice(p.length);
+  return !p || !tail || tail.startsWith('\n') ? tail : null;
+}
+
+/**
+ * Three-way merge for an append-only channel: `remote` followed by every message `local` added
+ * since `base` that `remote` lacks. Null when `local` rewrote history instead of appending.
+ * ponytail: messages are matched by exact text, so the same text from one agent in one minute counts once.
+ */
+export function mergeArenaChannel(base: string, local: string, remote: string): string | null {
+  const tail = arenaAppendedText(base, local);
+  if (tail === null) return null;
+  const known = new Set(splitArenaBlocks(remote).blocks);
+  const { preamble, blocks } = splitArenaBlocks(tail);
+  const remoteText = remote.replace(/\r\n/g, '\n');
+  const fresh = blocks.filter((b) => !known.has(b));
+  if (preamble && !remoteText.includes(preamble)) fresh.unshift(preamble);
+  if (fresh.length === 0) return remote;
+  const merged = `${[remoteText.trimEnd(), ...fresh].filter(Boolean).join('\n\n')}\n`;
+  return remote.includes('\r\n') ? merged.replace(/\n/g, '\r\n') : merged;
+}
+
 export function formatArenaMessage(input: ArenaMessageInput): string {
   const agent = input.agent.trim();
   if (!isValidArenaAgent(agent)) {
@@ -250,9 +317,11 @@ export function formatArenaMessage(input: ArenaMessageInput): string {
 
   const ts = formatArenaTimestamp(input.timestamp);
   const link = input.link?.replace(/[\r\n]+/g, ' ').trim();
-  const body = link ? `${content} — ${link}` : content;
+  const safe = sanitizeArenaBody(content);
+  const endsInFence = nextArenaFence(safe.slice(safe.lastIndexOf('\n') + 1), null) !== null;
+  const body = link ? `${safe}${endsInFence ? '\n\n' : ' — '}${link}` : safe;
 
-  return `[${ts}] [${agent}] [${type}] -> ${body}`;
+  return `[${ts}] [${agent}] [${type}] ->${body.startsWith('\n') ? '' : ' '}${body}`;
 }
 
 export function appendArenaMessageRaw(raw: string, input: ArenaMessageInput): string {
@@ -357,6 +426,45 @@ export function computeNextElo(
     gemini: Math.round(geminiElo + k * (sa - ea)),
     claude: Math.round(claudeElo + k * (sb - eb)),
   };
+}
+
+export type ArenaVerdict =
+  | { action: 'entry'; team: ArenaTeam; repo: string; reason: string; points: number }
+  | { action: 'undo'; id: string }
+  | { action: 'round'; winner: ArenaTeam };
+
+/** Checks an untrusted Judge request. Throws with a message meant for the Product Owner. */
+export function parseArenaVerdict(input: unknown): ArenaVerdict {
+  const v = (input ?? {}) as Record<string, unknown>;
+  const isTeam = (t: unknown): t is ArenaTeam => t === 'gemini' || t === 'claude';
+  if (v.action === 'undo' && typeof v.id === 'string' && v.id) return { action: 'undo', id: v.id };
+  if (v.action === 'round' && isTeam(v.winner)) return { action: 'round', winner: v.winner };
+  if (v.action !== 'entry') throw new Error('Phán quyết không hợp lệ.');
+  if (!isTeam(v.team)) throw new Error('Hãy chọn đội nhận điểm.');
+  const reason = typeof v.reason === 'string' ? v.reason.trim().slice(0, 300) : '';
+  if (!reason) throw new Error('Hãy nhập lý do.');
+  if (!Number.isInteger(v.points) || v.points === 0 || Math.abs(v.points as number) > 100) {
+    throw new Error('Điểm phải là số nguyên khác 0, từ -100 đến 100.');
+  }
+  const repo = typeof v.repo === 'string' ? v.repo.trim().slice(0, 100) : '';
+  return { action: 'entry', team: v.team, repo, reason, points: v.points as number };
+}
+
+export function applyArenaVerdict(scores: ArenaScoresData, verdict: ArenaVerdict, id: string, now = new Date()): ArenaScoresData {
+  if (verdict.action === 'round') {
+    return {
+      ...scores,
+      elo: computeNextElo(scores.elo.gemini, scores.elo.claude, verdict.winner),
+      wins: { ...scores.wins, [verdict.winner]: scores.wins[verdict.winner] + 1 },
+    };
+  }
+  if (verdict.action === 'undo') {
+    const entries = scores.entries.filter((e) => e.id !== verdict.id);
+    if (entries.length === scores.entries.length) throw new Error('Không tìm thấy mục điểm này.');
+    return { ...scores, entries };
+  }
+  const { team, repo, reason, points } = verdict;
+  return { ...scores, entries: [...scores.entries, { id, time: formatArenaTimestamp(now), team, repo, reason, points }] };
 }
 
 export function computeArenaScoreTotals(scores: ArenaScoresData | null): {

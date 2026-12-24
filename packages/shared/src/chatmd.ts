@@ -1,5 +1,13 @@
 import yaml from 'js-yaml';
-import { formatArenaTimestamp, inferArenaTeam, isArenaCommsPath, parseArenaHeading } from './arena.js';
+import {
+  formatArenaMessage,
+  inferArenaTeam,
+  isArenaCommsPath,
+  isValidArenaMessageType,
+  nextArenaFence,
+  parseArenaHeading,
+  type ArenaFence,
+} from './arena.js';
 import type {
   ActionItem,
   AgentConfig,
@@ -390,18 +398,9 @@ function inferArenaAgents(messages: ChatMessage[]): AgentConfig[] {
 }
 
 function hasArenaHeadingOutsideFences(lines: string[]): boolean {
-  let activeFence: { char: string; len: number } | null = null;
+  let activeFence: ArenaFence = null;
   for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!activeFence) {
-        activeFence = { char: marker[0], len: marker.length };
-      } else if (activeFence.char === marker[0] && marker.length >= activeFence.len) {
-        activeFence = null;
-      }
-      continue;
-    }
+    activeFence = nextArenaFence(line, activeFence);
     if (!activeFence && parseArenaHeading(line, 1)) {
       return true;
     }
@@ -425,23 +424,13 @@ function scanChatMd(raw: string, filePath = '') {
   const blocks: ScannedBlock[] = [];
 
   let currentBlock: ScannedBlock | null = null;
-  let activeFence: { char: string; len: number } | null = null;
+  let activeFence: ArenaFence = null;
   let offset = text.length - body.length;
 
   for (const line of lines) {
     const lineStart = offset;
     offset += line.length + 1;
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const char = marker[0];
-      const len = marker.length;
-      if (!activeFence) {
-        activeFence = { char, len };
-      } else if (activeFence.char === char && len >= activeFence.len) {
-        activeFence = null;
-      }
-    }
+    activeFence = nextArenaFence(line, activeFence);
 
     if (!activeFence) {
       let heading: RawHeadingMatch | null = null;
@@ -620,14 +609,18 @@ function findBlockIndex(scan: ReturnType<typeof scanChatMd>, messageId: string):
 }
 
 function serializeArenaBlock(msg: ChatMessage): string {
-  const rawType = (msg.meta?.arenaType || msg.meta?.headingSuffix || 'PROPOSAL').trim().toUpperCase();
-  const ts = formatArenaTimestamp(msg.timestamp || new Date());
-  const content = (msg.content || '').trim();
-  return `[${ts}] [${msg.author}] [${rawType}] -> ${content}`;
+  const type = (msg.meta?.arenaType || msg.meta?.headingSuffix || '').trim().toUpperCase();
+  return formatArenaMessage({
+    agent: msg.author,
+    type: isValidArenaMessageType(type) ? type : 'PROPOSAL',
+    timestamp: msg.timestamp || undefined,
+    content: msg.content,
+  });
 }
 
-export function appendMessageRaw(raw: string, msg: ChatMessage): string {
-  const scan = scanChatMd(raw);
+/** Pass `filePath` so an Arena channel with no messages yet still gets the Arena format. */
+export function appendMessageRaw(raw: string, msg: ChatMessage, filePath = ''): string {
+  const scan = scanChatMd(raw, filePath);
   return withEol(raw, (text) => {
     const head = text.trimEnd();
     const block = scan.isArenaFormat ? serializeArenaBlock(msg) : serializeBlock(msg, scan.hasH3ThreadMsg);

@@ -4,7 +4,9 @@ import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import {
   ARENA_CHANNELS,
+  arenaAppendedText,
   extractInsights,
+  isArenaCommsPath,
   isBoardFilePath,
   parseChatMd,
   type ChatDocument,
@@ -209,12 +211,34 @@ export class WorkspaceSync extends EventEmitter {
     return Array.from(this.docs.values()).map((e) => e.doc);
   }
 
+  /** Every write goes through writeRaw/patchRaw, so edit, rerun and raw-save are all covered here. */
+  private assertArenaAppendOnly(absPath: string, prev: string, next: string): void {
+    if (!isArenaCommsPath(this.toRelative(absPath)) || arenaAppendedText(prev, next) !== null) return;
+    throw Object.assign(new Error('Kênh Arena chỉ cho ghi nối: không sửa hay xoá tin đã gửi.'), { statusCode: 409 });
+  }
+
+  /** Runs `task` while no one can write the Arena channels through this server. */
+  lockArenaChannels<T>(task: () => Promise<T>): Promise<T> {
+    return ARENA_CHANNELS.reduceRight<() => Promise<T>>(
+      (inner, ch) => () => this.writeQueue.enqueue(this.resolveSafe(ch.filePath), inner),
+      task
+    )();
+  }
+
+  async updateScores(update: (raw: string | null) => string): Promise<void> {
+    const absPath = this.resolveSafe('scores.json');
+    await this.writeQueue.enqueue(absPath, async () => {
+      await this.writeQueue.writeAtomic(absPath, update(await fs.readFile(absPath, 'utf8').catch(() => null)));
+    });
+  }
+
   async writeRaw(relPath: string, rawContent: string): Promise<ChatDocument> {
     const absPath = this.resolveSafe(relPath);
     if (!this.isWatchedPath(absPath)) {
       throw new Error('File must be chat.md, end with .chat.md, or be an Arena comms/*.md channel');
     }
     return this.writeQueue.enqueue(absPath, async () => {
+      this.assertArenaAppendOnly(absPath, await fs.readFile(absPath, 'utf8').catch(() => ''), rawContent);
       await this.writeQueue.writeAtomic(absPath, rawContent);
       return this.storeParsed(absPath, rawContent, 'server', true);
     });
@@ -236,6 +260,7 @@ export class WorkspaceSync extends EventEmitter {
       const latestRaw = await fs.readFile(absPath, 'utf8');
       const nextRaw = patch(latestRaw, parseChatMd(latestRaw, this.toRelative(absPath)));
       if (nextRaw !== latestRaw) {
+        this.assertArenaAppendOnly(absPath, latestRaw, nextRaw);
         await this.writeQueue.writeAtomic(absPath, nextRaw);
       }
       return this.storeParsed(absPath, nextRaw, 'server', true);

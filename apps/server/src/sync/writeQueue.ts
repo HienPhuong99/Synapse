@@ -41,11 +41,13 @@ export class WriteQueue {
     const prev = this.queues.get(key) ?? Promise.resolve();
     const next = prev.then(task, task);
 
-    const settled = next.finally(() => {
+    // The caller handles a failed task through `next`; rejecting here too would crash the process.
+    const release = () => {
       if (this.queues.get(key) === settled) {
         this.queues.delete(key);
       }
-    });
+    };
+    const settled: Promise<void> = next.then(release, release);
     this.queues.set(key, settled);
     return next;
   }

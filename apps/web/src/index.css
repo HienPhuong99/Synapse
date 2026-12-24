@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* The app has its own day/night switch, so `dark:` follows that and not the system setting. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 :root {
   --bg: #f8f9fb;
   --ink: #111418;

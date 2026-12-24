@@ -131,7 +131,7 @@ export function TopMenubar({ onSwitchWorkspace, onOpenSettings }: TopMenubarProp
             </svg>
           </span>
           <h1
-            className="text-[14px] font-bold tracking-tight text-[var(--ink)]"
+            className="sr-only text-[14px] font-bold tracking-tight text-[var(--ink)] sm:not-sr-only"
             style={{ fontFamily: 'var(--font-head)' }}
           >
             Synapse
@@ -194,7 +194,7 @@ export function TopMenubar({ onSwitchWorkspace, onOpenSettings }: TopMenubarProp
             <span>Arena</span>
             {arenaState?.isArenaWorkspace && arenaTotalMsgs > 0 && (
               <span
-                className={`ml-0.5 rounded-full px-1.5 py-0 font-mono text-[10px] tabular-nums ${
+                className={`ml-0.5 hidden rounded-full px-1.5 py-0 font-mono text-[10px] tabular-nums sm:inline ${
                   viewMode === 'arena'
                     ? 'bg-white/20 text-[var(--btn-ink)]'
                     : 'bg-[var(--accent)]/15 text-[var(--accent)]'
